@@ -8,6 +8,7 @@ not been tagged yet.
 ### Changed
 
 - Redesign the agent overlay around the ego mark: a chip whose disc spins while the agent acts and rests on the logo when it stops, and a frame drawn by two strokes that leave the chip and run down both sides of the tab. The idle label now reads "parado há", with the accent it was missing.
+- Update CodeQL Action to v4.37.8 in the SAST and Scorecard workflows.
 
 ### Fixed
 

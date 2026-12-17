@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="10">
+<title>Gauntlet — ego-browser CLI + host</title>
+<body style="font:16px/1.6 system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem">
+<h1>ego-browser CLI + ego-linux-host</h1>
+<p><b>Barra:</b> cold ≤ 0.8s · warm ≤ 0.10s p50 · isolamento entre task spaces · daemon único · refs corretos e nunca obsoletos em silêncio · clique que acerta ou erra alto · snapshot íntegro com locator que funciona · leitura semântica que não degrada sob concorrência · <b>Rodada:</b> 16 · <b>Parada:</b> a parte numérica bateu; o resto é uso, você é o freio</p>
+<h2>Maior lacuna desta rodada</h2>
+<p>Um cliente que apenas <b>abria uma aba</b> — a primeira linha de quase todo script — derrubava o leitor semântico de outro agente. A vazão caía de 121 para 11 leituras em 20 segundos, com pior caso de 15,9s. Não era renderer travado nem carga: o p50 ficava em 190ms, então o leitor estava bem exceto quando estava catastroficamente mal.</p>
+<p>A causa era mais rica que o diagnóstico. Havia <b>três</b> caminhos mudando o foco sem passar pela fila: o <code>activateTarget</code> que o harness manda dentro de todo <code>openOrReuseTab</code>, o overlay cosmético (pintar um badge derrubava a leitura alheia) e a criação de aba, que o Chrome foca ao nascer. Por baixo, o lease ficava preso num cliente já desconectado — era isso que fazia todo mundo esperar exatos 2000ms por leitura.</p>
+<h2>O que mudou</h2>
+<ul>
+<li>A1: os três caminhos passaram a respeitar a fila, o lease é liberado quando o socket fecha, e leitura órfã é reenviada com a aba reativada em vez de ficar pendurada. Leitor concorrente ficou indistinguível de leitor sozinho.</li>
+<li>A1: o log dizia "essa leitura vai falhar" e a leitura não falhava — devolvia o valor certo 16s depois. Agora diz o desfecho real e traz método, space e aba, para dar pra correlacionar com o script que travou.</li>
+<li>A1: spaces passaram a ser coletados dentro da vida do daemon (302 viraram 7). A primeira versão quebrou na prática apagando space recém-criado por outro cliente, o que rendeu a segunda proteção.</li>
+<li>A2: sete afirmações do doc não batiam com a medição. Quatro ele <b>removeu</b> em vez de substituir por número novo, porque dependiam de comportamento em correção — o doc passou a mandar o agente medir o próprio fan-out.</li>
+<li>A2: role digitado errado agora erra com sugestão (<code>buton</code> → <code>button</code>) em vez de devolver zero resultados. E o probe do quick start trocou para <code>page.title()</code>, porque o anterior devolvia "Contents" da barra lateral em qualquer artigo.</li>
+</ul>
+<h2>Antes / depois</h2>
+<p>Cold com profile real 1.13s → 0.41s. Warm 0.09 → 0.06s. Query semântica 844 → 179ms, e 9ms quando escopada. Leitura em tab de fundo travava 15s → 250ms. Leitor sob concorrência: 11 leituras com pior caso de 16s → 111 leituras com pior caso de 250ms. Snapshot derrubava a conexão CDP → 310KB em 350ms. Refs resolviam outro elemento ou nó morto → resolvem, ou recusam em 1ms. Encadeamento devolvia 0 → devolve a contagem real, e agora clica. Testes 309 → 337 no harness, 130 → 157 no host.</p>
+</body>

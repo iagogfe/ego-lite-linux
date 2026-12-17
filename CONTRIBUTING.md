@@ -1,10 +1,10 @@
 # Contributing Guide
 
-Thanks for your interest in contributing to **ego-browser (ego-lite)**! This guide is aimed at developers who want to build on top of the project or submit patches upstream. It covers the architecture, local development workflow, code conventions, and PR process.
+Thanks for your interest in contributing to **ego-lite-linux**! This guide covers the architecture, local development workflow, code conventions, and PR process.
 
-> For the project vision, see [`README.md`](./README.md). For the agent-facing runbook, see [`skills/ego-browser/SKILL.md`](./skills/ego-browser/SKILL.md) (or [`SKILL.zh.md`](./skills/ego-browser/SKILL.zh.md)). For repo-level guidance, see [`AGENTS.md`](./AGENTS.md).
+> For the project vision, see [`README.md`](./README.md). For the agent-facing runbook, see [`skills/ego-browser/SKILL.md`](./skills/ego-browser/SKILL.md). For repo-level guidance, see [`AGENTS.md`](./AGENTS.md).
 
-> **This fork.** Most of this guide is inherited from upstream [`citrolabs/ego-lite`](https://github.com/citrolabs/ego-lite) and describes `package/ego-browser`. Changes to the harness, the skill, or site learnings belong upstream — send them there. What is specific to this repo is the Linux host in [`package/ego-linux-host`](./package/ego-linux-host) (its own `npm ci && npm test`, see its README) and `skills/ego-browser/scripts/install-linux.sh`.
+> **This fork.** The helper runtime and skill started from upstream [`citrolabs/ego-lite`](https://github.com/citrolabs/ego-lite), but this repository also owns the Linux integration and fork-specific changes such as tab reuse and startup tab reconciliation. Send changes for this repository here; coordinate with upstream only when a change is intended to be portable.
 
 ---
 
@@ -38,7 +38,7 @@ Thanks for your interest in contributing to **ego-browser (ego-lite)**! This gui
 ## 2. Repository Layout
 
 ```
-ego-lite/
+ego-lite-linux/
 ├── package/ego-browser/        # The runnable npm package (TypeScript)
 │   ├── src/                    # Core source
 │   │   ├── index.ts            # SDK / CLI bootstrap
@@ -60,13 +60,17 @@ ego-lite/
 │   ├── scripts/
 │   │   ├── build.mjs           # esbuild + rollup bundler
 │   │   └── validate-site-skills.ts
-│   ├── test/                   # node --test suites
-│   ├── artifacts/              # Build output (published to GitHub Release by CI)
-│   ├── dist/                   # tsc output (gitignored)
+│   ├── src/**/*.test.mjs       # node --test suites
+│   ├── test/fixture-server.test.js
+│   ├── dist/                   # Build output (gitignored: dist/src + dist/out)
 │   ├── package.json
 │   └── tsconfig.json
+├── package/ego-linux-host/     # Linux daemon and CLI shim
+│   ├── src/                    # Host source and tests
+│   ├── scripts/                # Smoke helpers
+│   └── README.md
 ├── skills/ego-browser/         # Agent skill package
-│   ├── SKILL.md / SKILL.zh.md  # Agent usage guide
+│   ├── SKILL.md                # Agent usage guide
 │   └── learnings/<site>/       # Per-site knowledge packs (github / google / x-com ...)
 ├── spec/                       # Spec references
 ├── public/                     # Demo assets
@@ -86,7 +90,7 @@ ego-lite/
 | Language | TypeScript (`tsc --noEmit` for typecheck only) |
 | Runtime | Node.js **>= 22**, ESM only (`"type": "module"`) |
 | Package manager | npm (commit `package-lock.json`) |
-| Bundler | esbuild + rollup (output: `artifacts/ego-browser/index.js`) |
+| Bundler | esbuild + rollup (output: `dist/out/index.js`) |
 | Tests | Node built-in `node --test` + `node:assert/strict` |
 | Runtime deps | Only `acorn` (lightweight parsing) |
 | Browser transport | Chrome DevTools Protocol (CDP) directly — **no Puppeteer / Playwright** |
@@ -102,7 +106,7 @@ ego-lite/
 cd package/ego-browser
 npm ci
 
-# 2. Build (produces dist/ and artifacts/ego-browser/index.js)
+# 2. Build (produces dist/src/ and dist/out/index.js)
 npm run build
 
 # 3. Typecheck
@@ -118,9 +122,9 @@ npm run validate:site-skills
 **Calling the CLI directly** (for local debugging):
 
 ```bash
-node artifacts/ego-browser/index.js <<'JS'
+node dist/out/index.js <<'JS'
 await waitForLoadState()
-console.log(await pageInfo())
+console.log(await page.info())
 JS
 ```
 
@@ -206,8 +210,6 @@ Control (`agent` ↔ `user`) is handed off via the `handOffTaskSpace` / `takeOve
 | `src/learning/validate-learning-format.ts` | Site manifest validator |
 | `scripts/build.mjs` | Uses `.build.lock` to prevent concurrent builds; esbuild transform + rollup bundle into a single file |
 
-> Historical note: the repo is migrating from `.js` to `.ts`. If `AGENTS.md` still mentions `.js` files, defer to the current `src/*.ts`.
-
 ---
 
 ## 7. Site Learnings
@@ -232,7 +234,7 @@ learnings/<site>/
    cd package/ego-browser
    npm run validate:site-skills
    ```
-5. Add at least one behavior test in the `test/site-skills.test.js` style.
+5. Add a behavior test in the matching `src/**/*.test.mjs` suite when the learning changes runtime behavior.
 
 **Hard constraints for learning packs**:
 
@@ -245,7 +247,7 @@ learnings/<site>/
 ## 8. Testing & Quality
 
 - Test framework: `node --test` with `node:assert/strict`
-- Test files: `package/ego-browser/test/*.test.js`, split by responsibility (runtime / helpers / resolver / nav-driver / site-skills / build / state ...)
+- Test files: `package/ego-browser/src/**/*.test.mjs` plus `package/ego-browser/test/fixture-server.test.js`, split by responsibility (runtime / helpers / resolver / navigation / site skills / state ...)
 - Style: behavior-driven, using **temp workspaces + `setOverrides()`** for stub injection — no real browser launches
 
 **Minimum pre-submit bar**:
@@ -258,10 +260,10 @@ npm run validate:site-skills   # if learnings changed
 
 **When to add/extend tests**:
 
-- Changes to session / connection handling → add cases in `browser-runtime.test.js` / `session-injection.test.js`
-- Changes to the resolver → `element-resolver.test.js`
-- New helper → `helpers.test.js` or the matching driver test
-- Changes to learning loading → `site-skills.test.js` / `validate-site-skills.test.js`
+- Changes to session / connection handling → add cases in `src/browser-runtime.test.mjs`
+- Changes to the resolver → `src/element-resolver.test.mjs`
+- New helper → `src/helpers.test.mjs` or the matching driver test
+- Changes to learning loading → `src/learning/index.test.mjs`
 
 ---
 
@@ -275,7 +277,7 @@ npm run validate:site-skills   # if learnings changed
 - **Shared state goes through the `state.ts` singleton** — do not thread `connection` / `send` through function parameters
 - **Helpers are injected, not imported**: agent scripts do not `import`; all helpers are placed in scope by `run.ts`
 - **Snapshot refs (`@eN`) are short-lived**: re-snapshot after any DOM mutation; for long-lived values use `loc=...` or stable CSS / ARIA
-- **No lint / prettier**: style is enforced by convention and code review. When editing, blend in with the surrounding code instead of introducing a new style
+- **Prettier**: the quality-gates workflow checks changed TypeScript, JavaScript, JSON, and Markdown files under `package/`; elsewhere, blend in with the surrounding style
 
 ---
 
@@ -311,16 +313,17 @@ Add at least one release-note label so generated releases are grouped correctly:
 - [ ] If learnings changed, `npm run validate:site-skills` passes
 - [ ] Change is "minimal surgical edit" (see §12)
 - [ ] No undeclared runtime dependencies introduced
-- [ ] Public helper names / docs are kept in sync (update both `SKILL.md` and `SKILL.zh.md`)
+- [ ] Public helper names / docs are kept in sync with `skills/ego-browser/SKILL.md`
 
 ---
 
 ## 11. Release & CI
 
-- CI config: `.github/workflows/ci.yml` — every push to `main` and every PR runs, on Node 22 + ubuntu-latest:
+- CI config: `.github/workflows/ci.yml` runs on every push to `main` and every PR. Package jobs use Node 22 and 24 on `ubuntu-latest`; the Chrome E2E job uses Node 22:
   - `package/ego-browser`: `npm ci` → `npm test` → `npm run validate:site-skills`
   - `package/ego-linux-host`: `npm ci` → `npm test` (build + typecheck + `node --test`, Chrome-free)
-- `.github/workflows/quality-gates.yml` adds prettier, `npm audit`, and typecheck for `package/ego-browser` changes.
+- `.github/workflows/quality-gates.yml` runs Prettier on changed package files; CI owns typecheck and tests, while `security.yml` runs the dependency scan.
+- `.github/workflows/security.yml` runs Gitleaks, osv-scanner, Semgrep, and CodeQL Action v4; `.github/workflows/scorecard.yml` uploads SARIF through the same CodeQL Action version.
 - `.github/workflows/release.yml` creates a GitHub Release for `vX.Y.Z` tags with notes grouped by `.github/release.yml`; the release notes are the generated changelog for that version.
 - `CHANGELOG.md` keeps the current unreleased notes. This fork publishes no npm packages.
 - The build script `scripts/build.mjs` uses `.build.lock` to prevent concurrent builds.

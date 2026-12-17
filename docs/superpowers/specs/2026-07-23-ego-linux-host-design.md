@@ -110,12 +110,12 @@ Ownership **policy tables** already live in `package/ego-browser/src/helpers.ts`
 
 ### 4.3 Enforcement rules
 
-1. `listTabs` / `createTab` / session attach operate only on the **currently selected** space’s targets (agent view).
+1. `listTabs` / `createTab` / session attach operate only on the **currently selected agent-owned** space’s targets. With user control or handoff active, tab metadata and mutations fail with `EGO_TASK_SPACE_USER_IN_CONTROL`.
 2. New tabs from `createTab` join the selected space.
 3. Tabs opened by the human in the UI without space metadata join the `user` space (MVP).
 4. Agents never receive another space’s `targetId` from `listTabs` (except explicit debug flags).
 5. Parallel agent spaces = disjoint tab sets.
-6. Selecting a `user`-owned space via `useTaskSpace` is allowed for listing identity, but page-level work and `snapshot` fail with `EGO_TASK_SPACE_USER_IN_CONTROL` until `claim` (or appropriate take-over flow).
+6. Selecting a `user`-owned space via `useTaskSpace` is allowed for listing identity, but tab/page work and `snapshot` fail with `EGO_TASK_SPACE_USER_IN_CONTROL` until `claim` (or appropriate take-over flow). The raw CDP bridge allows only the read-only `Browser.getVersion` command while user control is active; target/browser mutations remain blocked.
 7. `handOffTaskSpace` → ownership `agentDelegatedToUser`; page ops / snapshot reject with user-control code.
 8. `takeOverTaskSpace` → back to `agent`.
 9. `completeTaskSpace` with keep true/false follows harness semantics (`complete` vs `close` on ego bindings).

@@ -177,16 +177,31 @@ function formatLine(
  * them, so a row can say which of the duplicates it is. Built over all nodes,
  * not just printed rows: the resolver counts the ones the snapshot skips too.
  */
-function roleNameIndex(nodes: any[]): Map<string, number[]> {
-  const index = new Map<string, number[]>();
+type RoleNameEntry = {
+  count: number;
+  firstId: number;
+  ordinalById?: Map<number, number>;
+};
+
+function roleNameIndex(nodes: any[]): Map<string, RoleNameEntry> {
+  const index = new Map<string, RoleNameEntry>();
   for (const node of nodes) {
     if (!node || node.ignored) continue;
     const backendNodeId = nodeBackendId(node);
     if (backendNodeId === undefined) continue;
     const key = `${nodeRole(node)}\u0000${nodeName(node)}`;
-    const list = index.get(key);
-    if (list) list.push(backendNodeId);
-    else index.set(key, [backendNodeId]);
+    const entry = index.get(key);
+    if (!entry) {
+      index.set(key, { count: 1, firstId: backendNodeId });
+      continue;
+    }
+    if (!entry.ordinalById) {
+      entry.ordinalById = new Map([[entry.firstId, 0]]);
+    }
+    if (!entry.ordinalById.has(backendNodeId)) {
+      entry.ordinalById.set(backendNodeId, entry.count);
+    }
+    entry.count++;
   }
   return index;
 }
@@ -205,19 +220,19 @@ function roleNameIndex(nodes: any[]): Map<string, number[]> {
  * `includeStableLocator` forces the suffix on every row (still disambiguated).
  */
 function locatorSuffix(
-  index: Map<string, number[]>,
+  index: Map<string, RoleNameEntry>,
   role: string,
   name: string,
   backendNodeId: number,
   force: boolean,
 ): string | null {
-  const siblings = index.get(`${role}\u0000${name}`) || [];
-  const ambiguous = siblings.length > 1;
+  const siblings = index.get(`${role}\u0000${name}`);
+  const ambiguous = (siblings?.count ?? 0) > 1;
   if (!ambiguous && !force) return null;
   const base = `loc=role:${role}[name=${JSON.stringify(name)}]`;
   if (!ambiguous) return base;
-  const nth = siblings.indexOf(backendNodeId);
-  return nth < 0 ? base : `${base} >> nth=${nth}`;
+  const nth = siblings?.ordinalById?.get(backendNodeId);
+  return nth === undefined ? base : `${base} >> nth=${nth}`;
 }
 
 export function axTreeToSnapshot(
