@@ -741,6 +741,47 @@ test("the verdict lifts by itself once the tab answers again", async () => {
   assert.ok(result, "a recovered tab stayed blocked — the verdict never lifts");
 });
 
+test("the command that closes a dialog reaches a tab that answers nothing", async () => {
+  // An open confirm() blocks the renderer, so the probe gets no reply until
+  // the dialog is closed.
+  let dialogOpen = true;
+  const sm = new SpaceManager();
+  const fake = makeFakeCdp();
+  const realSend = fake.send;
+  fake.send = async (method: string, params?: object, sessionId?: string) => {
+    if (method === "Page.getFrameTree" && dialogOpen) {
+      return new Promise(() => undefined);
+    }
+    return realSend(method, params, sessionId);
+  };
+  const runtime = createEgoRuntime({
+    spaceManager: sm,
+    getCdp: () => fake,
+    ensureSession: async () => "s1",
+    probesBeforeVerdict: 1,
+    probeTimeoutMs: 20,
+    recheckProbeMs: 20,
+  });
+  const agent = sm.createAgentSpace("agent");
+  sm.use(agent.id);
+  await runtime.handle("createTab", { url: "https://agent/" });
+  const call = (id: number, method: string, params: object = {}) =>
+    runtime.handle("sendCDPMessage", {
+      payload: JSON.stringify({ id, method, params, sessionId: "s1" }),
+    });
+  const sent = () => fake.rawSent.map((m: any) => m.method);
+
+  await call(1, "Runtime.evaluate", { expression: "1" });
+  assert.deepEqual(sent(), [], "the blocked page gets no work");
+
+  await call(2, "Page.handleJavaScriptDialog", { accept: true });
+  assert.deepEqual(sent(), ["Page.handleJavaScriptDialog"]);
+
+  dialogOpen = false;
+  await call(3, "Runtime.evaluate", { expression: "1" });
+  assert.deepEqual(sent(), ["Page.handleJavaScriptDialog", "Runtime.evaluate"]);
+});
+
 test("closing an unresponsive tab clears its verdict and its space slot", async () => {
   const sm = new SpaceManager();
   const fakeCdp = makeFakeCdp();

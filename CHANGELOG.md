@@ -11,6 +11,7 @@ not been tagged yet.
 
 ### Fixed
 
+- Let `Page.handleJavaScriptDialog` reach a tab whose alert, confirm or prompt box is open, instead of reporting the tab as frozen with no way to close the box.
 - Drop the agent overlay to its idle state after the client disconnects, instead of leaving the tab claiming an agent is working on it.
 - Report the package version from `--doctor`, the client handshake and the status payload, instead of a literal that stayed at 0.1.0 through the 0.2.0 release.
 
