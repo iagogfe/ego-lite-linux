@@ -1139,8 +1139,17 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     // instead of buying another timeout on a renderer that answers nothing.
     // Navigation is the exception and the way out: the browser process, not
     // the wedged renderer, carries it out, so it is the recipe we hand back.
+    // A page showing an alert, confirm or prompt box answers no probe either,
+    // and the command that closes the box is its only way out.
+    const closesDialog = method === "Page.handleJavaScriptDialog";
+    if (closesDialog) {
+      clearTabStuck(
+        deps.spaceManager.activeTargetForSelected(),
+        "closing its dialog",
+      );
+    }
     const pageTarget =
-      pageDomain && !RECOVERY_METHODS.test(method)
+      pageDomain && !RECOVERY_METHODS.test(method) && !closesDialog
         ? deps.spaceManager.activeTargetForSelected()
         : null;
     if (pageTarget && !(await ensureTabAlive(pageTarget, method))) {
