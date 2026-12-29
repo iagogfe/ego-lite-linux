@@ -547,6 +547,28 @@ export class SpaceManager {
     }
   }
 
+  /**
+   * Put each tab a page opened in the space of the tab that opened it. The
+   * space keeps its active tab: the agent decides when to switch.
+   */
+  adoptOpenedTargets(targets: { targetId: string; openerId?: string }[]): void {
+    // Chrome lists tabs in any order, so a chain of openers can take several
+    // passes.
+    let adopted = true;
+    while (adopted) {
+      adopted = false;
+      for (const { targetId, openerId } of targets) {
+        if (!openerId || this.spaceIdForTarget(targetId) !== null) continue;
+        const spaceId = this.spaceIdForTarget(openerId);
+        const space = spaceId === null ? undefined : this.findSpace(spaceId);
+        if (!space) continue;
+        space.activeTargetId ??= space.targetIds[space.targetIds.length - 1];
+        space.targetIds.push(targetId);
+        adopted = true;
+      }
+    }
+  }
+
   private findSpace(id: number): Space | undefined {
     return this.spaces.find((s) => s.id === id);
   }

@@ -172,6 +172,41 @@ test("listTabs filters to selected space only", async () => {
   void fakeCdp;
 });
 
+test("listTabs includes the tabs a page of the space opened", async () => {
+  const page = (targetId: string, openerId?: string) => ({
+    targetId,
+    title: targetId,
+    url: `https://${targetId}/`,
+    type: "page",
+    ...(openerId ? { openerId } : {}),
+  });
+  const { runtime, sm, fakeCdp } = setup({ targets: [page("user")] });
+  sm.adoptOrphanTargets(["user"]);
+  const agent = sm.createAgentSpace("agent");
+  sm.use(agent.id);
+  const { targetId } = (await runtime.handle("createTab", {
+    url: "https://agent/",
+  })) as { targetId: string };
+  // The popup's own popup comes first, and one more belongs to the user's tab.
+  fakeCdp.targets.push(
+    page("grandchild", "child"),
+    page("child", targetId),
+    page("users-child", "user"),
+  );
+
+  const { tabs } = (await runtime.handle("listTabs")) as { tabs: any[] };
+  assert.deepEqual(tabs.map((t) => t.targetId).sort(), [
+    targetId,
+    "child",
+    "grandchild",
+  ]);
+  assert.equal(
+    tabs.find((t) => t.active)?.targetId,
+    targetId,
+    "opening a tab does not move the agent to it",
+  );
+});
+
 test("listTabs returns empty for agent space with no tabs (not user tabs)", async () => {
   const { sm, runtime } = setup({
     targets: [
