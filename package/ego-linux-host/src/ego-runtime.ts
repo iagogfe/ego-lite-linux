@@ -469,8 +469,9 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     if (deps.spaceManager.selected()) {
       deps.spaceManager.requireAgentControl();
     }
-    const allowed = new Set(deps.spaceManager.targetsForSelected());
     const all = await deps.getCdp().listPageTargets();
+    deps.spaceManager.adoptOpenedTargets(all);
+    const allowed = new Set(deps.spaceManager.targetsForSelected());
     const filtered = all.filter((t) => allowed.has(t.targetId));
     // The harness attaches `page` to the tab flagged active, so this must be
     // the space's own record, not Chrome's list order (which is arbitrary and

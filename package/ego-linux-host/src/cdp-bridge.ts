@@ -26,6 +26,8 @@ export type CdpPageTarget = {
   title: string;
   url: string;
   type: string;
+  /** The tab that opened this one, for a `target=_blank` link or window.open. */
+  openerId?: string;
 };
 
 export type CdpBridge = {
@@ -268,6 +270,7 @@ function wrapSessionAsBridge(
         title?: string;
         url?: string;
         type?: string;
+        openerId?: string;
       }>;
       return infos
         .filter((t) => t.type === "page")
@@ -276,6 +279,7 @@ function wrapSessionAsBridge(
           title: String(t.title ?? ""),
           url: String(t.url ?? ""),
           type: String(t.type ?? "page"),
+          ...(t.openerId ? { openerId: t.openerId } : {}),
         }));
     },
     async createTarget(url: string) {
