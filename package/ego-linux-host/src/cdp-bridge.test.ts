@@ -3,11 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Socket } from "node:net";
-import {
-  createCdpSession,
-  createCdpBridge,
-  connectCdp,
-} from "./cdp-bridge.js";
+import { createCdpSession, createCdpBridge, connectCdp } from "./cdp-bridge.js";
 
 /** Minimal injectable transport: records sends and delivers replies via onMessage. */
 function mockTransport() {
@@ -47,11 +43,7 @@ function attachMinimalWsServer(
   httpServer: ReturnType<typeof createServer>,
   onText: (text: string, reply: (text: string) => void) => void,
 ) {
-  const onUpgrade = (
-    req: IncomingMessage,
-    socket: Socket,
-    head: Buffer,
-  ) => {
+  const onUpgrade = (req: IncomingMessage, socket: Socket, head: Buffer) => {
     if (!req.url?.startsWith("/devtools/browser/")) {
       socket.destroy();
       return;
@@ -301,6 +293,9 @@ test("createCdpBridge createTarget returns targetId", async () => {
 test("createCdpBridge attach returns sessionId with flatten", async () => {
   const t = mockTransport();
   t.autoReply((msg) => {
+    if (msg.method === "Emulation.setFocusEmulationEnabled") {
+      return { id: msg.id, error: { message: "refused" } };
+    }
     assert.equal(msg.method, "Target.attachToTarget");
     assert.deepEqual(msg.params, { targetId: "tid-7", flatten: true });
     return { id: msg.id, result: { sessionId: "session-abc" } };
@@ -308,6 +303,10 @@ test("createCdpBridge attach returns sessionId with flatten", async () => {
   const bridge = createCdpBridge(t);
   const sessionId = await bridge.attach("tid-7");
   assert.equal(sessionId, "session-abc");
+  const last = JSON.parse(t.sent[t.sent.length - 1]);
+  assert.equal(last.method, "Emulation.setFocusEmulationEnabled");
+  assert.deepEqual(last.params, { enabled: true });
+  assert.equal(last.sessionId, "session-abc");
 });
 
 test("createCdpBridge sendRaw emits JSON without waiting", () => {

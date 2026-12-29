@@ -8,6 +8,7 @@ not been tagged yet.
 ### Changed
 
 - Redesign the agent overlay around the ego mark: a chip whose disc spins while the agent acts and rests on the logo when it stops, and a frame drawn by two strokes that leave the chip and run down both sides of the tab. The idle label now reads "parado há", with the accent it was missing.
+- Keep background tabs at full speed through focus emulation, so scripts in several task spaces no longer wait for each other's tab to be in front.
 
 ### Fixed
 
