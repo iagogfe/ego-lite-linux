@@ -299,7 +299,19 @@ function wrapSessionAsBridge(
           "Target.attachToTarget returned no sessionId",
         );
       }
-      return String(result.sessionId);
+      const sessionId = String(result.sessionId);
+      // Chrome slows the timers of a tab that is not in front and stops its
+      // animation frames, so agents working at once waited for each other.
+      // This lasts as long as the session. Not awaited: a tab that refuses it
+      // is only slower.
+      session
+        .send(
+          "Emulation.setFocusEmulationEnabled",
+          { enabled: true },
+          sessionId,
+        )
+        .catch(() => undefined);
+      return sessionId;
     },
   };
 }
