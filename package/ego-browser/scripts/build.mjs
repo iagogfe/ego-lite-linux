@@ -3,9 +3,10 @@ import {
   cp,
   mkdir,
   open,
-  readFile,
   readdir,
+  readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { builtinModules } from "node:module";
@@ -14,20 +15,43 @@ import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
 import { rollup } from "rollup";
+import resolve from "@rollup/plugin-node-resolve";
 import typescript from "@rollup/plugin-typescript";
 
-import { extractHelpDocs } from "./extract-help-docs.mjs";
-
-const HELP_DOCS_PLACEHOLDER = '"__EGO_EMBEDDED_HELP_DOCS__"';
+import { guidePlatforms, renderGuide } from "./render-guide.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(root));
 const distDir = join(root, "dist");
 const outDir = join(distDir, "out");
-const bundledCli = join(outDir, "index.js");
-const skillSourceDir = join(repoRoot, "skills", "ego-browser");
-const bundledSkillDir = join(outDir, "ego-browser");
+const bundledCliDir = outDir;
+const bundledCli = join(bundledCliDir, "index.js");
+// The usage guide printed by `ego-browser skill`, versioned with this SDK.
+const guideSource = join(root, "skill-body", "SKILL.md");
+const bundledGuideDir = join(outDir, "ego-browser");
+// The entry Skill the browser installs into ~/.agents/skills/ego-browser.
+const entrySkillSourceDir = join(repoRoot, "skills", "ego-browser");
+const bundledEntrySkillDir = join(outDir, "agent-skills", "ego-browser");
+const entrySkillEntries = [
+  "SKILL.md",
+  "references",
+  "scripts",
+  "agents",
+  "assets",
+];
 const buildLock = join(root, ".build.lock");
+
+// The pre-commit hooks build once and then run several checks that each start
+// with `npm run build`. They set this flag so those checks reuse that output.
+if (isTruthy(process.env.EGO_BROWSER_REUSE_BUILD)) {
+  if (await exists(bundledCli)) {
+    console.log(
+      `reusing the existing build at ${bundledCli} (EGO_BROWSER_REUSE_BUILD)`,
+    );
+    process.exit(0);
+  }
+  console.log("EGO_BROWSER_REUSE_BUILD is set but no build exists; building");
+}
 
 let lock;
 try {
@@ -44,7 +68,7 @@ try {
   await rm(join(root, "artifacts"), { recursive: true, force: true });
   await rm(join(root, "ego-browser.js"), { force: true });
   await rm(join(root, "bin"), { recursive: true, force: true });
-  await mkdir(outDir, { recursive: true });
+  await mkdir(bundledCliDir, { recursive: true });
 
   const common = {
     platform: "node",
@@ -67,6 +91,7 @@ try {
     input: join(root, "src/index.ts"),
     external: [...builtinModules, ...builtinModules.map((m) => `node:${m}`)],
     plugins: [
+      resolve(),
       typescript({
         tsconfig: join(root, "tsconfig.json"),
         compilerOptions: {
@@ -81,38 +106,31 @@ try {
   await bundle.write({ file: bundledCli, format: "esm", sourcemap: false });
   await bundle.close();
 
-  await embedHelpDocs(bundledCli, join(distDir, "src", "help-runtime.js"));
-
-  await cp(skillSourceDir, bundledSkillDir, { recursive: true });
+  // `SKILL.md` keeps every platform's passages, for launchers that do not
+  // pick a platform guide; `SKILL.<platform>.md` drops the others'.
+  await mkdir(bundledGuideDir, { recursive: true });
+  const guideMarkdown = await readFile(guideSource, "utf8");
+  await writeFile(
+    join(bundledGuideDir, "SKILL.md"),
+    renderGuide(guideMarkdown, { name: guideSource }),
+  );
+  for (const platform of guidePlatforms) {
+    await writeFile(
+      join(bundledGuideDir, `SKILL.${platform}.md`),
+      renderGuide(guideMarkdown, { platform, name: guideSource }),
+    );
+  }
+  for (const entry of entrySkillEntries) {
+    await cp(
+      join(entrySkillSourceDir, entry),
+      join(bundledEntrySkillDir, entry),
+      { recursive: true },
+    );
+  }
   await chmod(bundledCli, 0o755);
 } finally {
   await lock.close();
   await rm(buildLock, { force: true });
-}
-
-async function embedHelpDocs(...files) {
-  // The docs are extracted from the emitted bundle (it carries every helper's
-  // JSDoc with comments preserved) and injected into each build artifact that
-  // ships help-runtime, replacing the placeholder string constant. Doing this
-  // at build time means the runtime never has to read its own source. See
-  // GitHub issue #84.
-  const bundleSource = await readFile(files[0], "utf-8");
-  const docs = extractHelpDocs(bundleSource);
-  if (docs.length === 0) {
-    throw new Error("embedHelpDocs: extracted 0 helper docs from the bundle");
-  }
-  const injected = JSON.stringify(JSON.stringify(docs));
-  for (const file of files) {
-    const source = await readFile(file, "utf-8");
-    if (!source.includes(HELP_DOCS_PLACEHOLDER)) {
-      throw new Error(`embedHelpDocs: placeholder not found in ${file}`);
-    }
-    // Use a replacer function so `$` sequences in the JSON are inserted literally.
-    await writeFile(
-      file,
-      source.replace(HELP_DOCS_PLACEHOLDER, () => injected),
-    );
-  }
 }
 
 async function tsEntryPoints(dirs) {
@@ -136,4 +154,17 @@ async function collectTsFiles(absDir, relativeDir) {
     }
   }
   return files;
+}
+
+function isTruthy(value) {
+  return value === "1" || value === "true";
+}
+
+async function exists(path) {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
