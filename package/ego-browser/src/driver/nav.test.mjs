@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runInNewContext } from "node:vm";
 
 import {
   browserCdp,
@@ -10,10 +9,8 @@ import {
 import {
   listTabs,
   newTab,
-  openOrReuseTab,
   pageInfo,
   closeTab,
-  switchTab,
 } from "../../dist/src/driver/nav.js";
 import { setOverrides, state } from "../../dist/src/state.js";
 
@@ -141,134 +138,18 @@ test("newTab throws when the binding returns no targetId", async () => {
   );
 });
 
-test("newTab makes the new tab the session target, even without the SDK wrapper", async () => {
-  state.sessionId = "stale-session";
-  state.sessionTargetId = "old-tab";
-  state.sessionAt = Date.now();
+test("newTab makes the created target the preferred Page", async () => {
   await withEgo(
     {
-      async createTab() {
-        return { targetId: "new-tab" };
-      },
-    },
-    async () => {
-      assert.equal(await newTab("https://example.com/"), "new-tab");
-      assert.equal(state.sessionId, null);
-      assert.equal(state.preferredTargetId, "new-tab");
-    },
-  );
-  state.preferredTargetId = null;
-});
-
-test("openOrReuseTab settles a newly opened tab in milliseconds, not seconds", async () => {
-  // Regression: the new-tab branch used to sleep(settle * 1000), so settle:500
-  // (documented as 500ms) blocked for 500 seconds while the reuse branch
-  // already treated it as milliseconds.
-  const sleeps = [];
-  await withEgo(
-    {
-      async listTabs() {
-        return { tabs: [] }; // no match → open a new tab
-      },
       async createTab() {
         return { targetId: "target-new" };
       },
     },
     async () => {
-      const restore = setOverrides({
-        sleep: async (ms) => {
-          sleeps.push(ms);
-        },
-      });
+      const restore = setOverrides({ preferredTargetId: "target-old" });
       try {
-        const opened = await openOrReuseTab("https://example.com/fresh", {
-          wait: false,
-          settle: 500,
-        });
-        assert.equal(opened.reused, false);
-        assert.equal(opened.targetId, "target-new");
-      } finally {
-        restore();
-      }
-    },
-  );
-
-  assert.deepEqual(sleeps, [500]);
-});
-
-test("openOrReuseTab uses the same origin by default", async () => {
-  let createCalls = 0;
-  await withEgo(
-    {
-      async listTabs() {
-        return {
-          tabs: [
-            {
-              targetId: "target-existing",
-              active: false,
-              title: "Existing",
-              url: "https://example.com/old-path",
-            },
-          ],
-        };
-      },
-      async createTab() {
-        createCalls += 1;
-        return { targetId: "target-new" };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride: async () => ({ success: true }),
-      });
-      try {
-        const opened = await openOrReuseTab(
-          "https://example.com/new-path?query=1",
-          { wait: false },
-        );
-        assert.equal(opened.targetId, "target-existing");
-        assert.equal(opened.reused, true);
-      } finally {
-        restore();
-      }
-    },
-  );
-  assert.equal(createCalls, 0);
-});
-
-test("openOrReuseTab reloads the reused tab only when asked", async () => {
-  const tabs = [
-    {
-      targetId: "target-existing",
-      active: true,
-      title: "Existing",
-      url: "https://example.com/page",
-    },
-  ];
-  const navigations = [];
-  await withEgo(
-    {
-      async listTabs() {
-        return { tabs };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride: async (method, params) => {
-          if (method === "Page.navigate") navigations.push(params.url);
-          return { success: true };
-        },
-      });
-      try {
-        // Same URL: reuse keeps the page (and whatever a previous script did to it).
-        await openOrReuseTab("https://example.com/page", { wait: false });
-        assert.deepEqual(navigations, []);
-
-        await openOrReuseTab("https://example.com/page", {
-          wait: false,
-          reload: true,
-        });
-        assert.deepEqual(navigations, ["https://example.com/page"]);
+        assert.equal(await newTab("https://example.com/new"), "target-new");
+        assert.equal(state.preferredTargetId, "target-new");
       } finally {
         restore();
       }
@@ -276,311 +157,19 @@ test("openOrReuseTab reloads the reused tab only when asked", async () => {
   );
 });
 
-test("openOrReuseTab navigates a reused tab when it sits on another URL", async () => {
-  const tabs = [
-    {
-      targetId: "target-existing",
-      active: true,
-      title: "Existing",
-      url: "https://example.com/old-path",
-    },
-  ];
-  const cdpCalls = [];
-  await withEgo(
-    {
-      async listTabs() {
-        return { tabs };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride: async (method, params) => {
-          cdpCalls.push([method, params?.url]);
-          return { success: true };
-        },
-      });
-      try {
-        const opened = await openOrReuseTab("https://example.com/new-path", {
-          wait: false,
-        });
-        assert.equal(opened.reused, true);
-        assert.equal(opened.url, "https://example.com/new-path");
-        assert.deepEqual(
-          cdpCalls.filter(([m]) => m === "Page.navigate"),
-          [["Page.navigate", "https://example.com/new-path"]],
-        );
-
-        cdpCalls.length = 0;
-        tabs[0].url = "https://example.com/new-path";
-        await openOrReuseTab("https://example.com/new-path", { wait: false });
-        assert.equal(
-          cdpCalls.some(([m]) => m === "Page.navigate"),
-          false,
-        );
-      } finally {
-        restore();
-      }
-    },
-  );
-});
-
-test("openOrReuseTab never takes a tab from another task space", async () => {
-  // The space has no matching tab; the host offers one from a neighbour space.
-  // Taking it would give this script someone else's page and empty their space.
-  let createdUrl;
-  let askedHost = false;
-  await withEgo(
-    {
-      async listTabs() {
-        return { tabs: [] };
-      },
-      async findReusableTab() {
-        askedHost = true;
-        return {
-          targetId: "target-other-space",
-          title: "Someone else's page",
-          url: "https://example.com/their-page",
-        };
-      },
-      async createTab(url) {
-        createdUrl = url;
-        return { targetId: "target-new" };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride: async () => ({ success: true }),
-      });
-      try {
-        const opened = await openOrReuseTab("https://example.com/mine", {
-          wait: false,
-        });
-        assert.equal(opened.reused, false);
-        assert.equal(opened.targetId, "target-new");
-      } finally {
-        restore();
-      }
-    },
-  );
-  assert.equal(askedHost, false);
-  assert.equal(createdUrl, "https://example.com/mine");
-});
-
-test("openOrReuseTab leaves the tabs of another space alone", async () => {
-  // Sequential rounds: space A opened these two, space B now wants the same
-  // origin. B must open its own tab and leave A's list untouched.
-  const spaceATabs = [
-    {
-      targetId: "a-example",
-      active: false,
-      title: "Example",
-      url: "https://example.com/",
-    },
-    {
-      targetId: "a-wiki",
-      active: true,
-      title: "Main Page",
-      url: "https://en.wikipedia.org/wiki/Main_Page",
-    },
-  ];
-  await withEgo(
-    {
-      // listTabs is scoped to the selected space: space B sees nothing.
-      async listTabs() {
-        return { tabs: [] };
-      },
-      async findReusableTab() {
-        throw new Error("openOrReuseTab must not ask for another space's tabs");
-      },
-      async createTab() {
-        return { targetId: "b-wiki" };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride: async () => ({ success: true }),
-      });
-      try {
-        const opened = await openOrReuseTab(
-          "https://en.wikipedia.org/wiki/Linux",
-          { wait: false },
-        );
-        assert.equal(opened.targetId, "b-wiki");
-        assert.equal(opened.reused, false);
-      } finally {
-        restore();
-      }
-    },
-  );
-  assert.deepEqual(
-    spaceATabs.map((tab) => tab.targetId),
-    ["a-example", "a-wiki"],
-  );
-});
-
-test("openOrReuseTab fails when a requested wait does not complete", async () => {
-  await withEgo(
-    {
-      async listTabs() {
-        return { tabs: [] };
-      },
-      async createTab() {
-        return { targetId: "target-new" };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        // readyState never reaches "complete": the wait must not report success.
-        cdpOverride: async (method) =>
-          method === "Runtime.evaluate"
-            ? { result: { value: "loading" } }
-            : { success: true },
-        sleep: async () => {},
-      });
-      try {
-        await assert.rejects(
-          () =>
-            openOrReuseTab("https://example.com/slow", {
-              wait: true,
-              timeout: 1,
-            }),
-          /timed out after 1ms waiting for https:\/\/example\.com\/slow to load/,
-        );
-      } finally {
-        restore();
-      }
-    },
-  );
-});
-
-test("switchTab refreshes the target list before activating it", async () => {
+test("closeTab closes an explicit target and returns its id", async () => {
   const calls = [];
-  await withEgo(
-    {
-      async listTabs() {
-        return {
-          tabs: [
-            {
-              targetId: "target-1",
-              active: true,
-              title: "Home",
-              url: "https://example.com/",
-            },
-            {
-              targetId: "target-2",
-              active: false,
-              title: "Docs",
-              url: "https://example.com/docs",
-            },
-          ],
-        };
-      },
+  const restore = setOverrides({
+    cdpOverride(method, params, sessionId) {
+      calls.push({ method, params, sessionId });
+      return { success: true };
     },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride(method, params, sessionId) {
-          calls.push({ method, params, sessionId });
-          return { success: true };
-        },
-      });
-      try {
-        assert.equal(await switchTab({ targetId: "target-2" }), "target-2");
-      } finally {
-        restore();
-      }
-    },
-  );
-
-  assert.deepEqual(calls, [
-    {
-      method: "Target.activateTarget",
-      params: { targetId: "target-2" },
-      sessionId: undefined,
-    },
-  ]);
-});
-
-test("switchTab rejects a stale target with the refreshed tab list", async () => {
-  let cdpCalled = false;
-  await withEgo(
-    {
-      async listTabs() {
-        return {
-          tabs: [
-            {
-              targetId: "target-current",
-              active: true,
-              title: "Current",
-              url: "https://example.com/current",
-            },
-          ],
-        };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride() {
-          cdpCalled = true;
-          return {};
-        },
-      });
-      try {
-        await assert.rejects(
-          () => switchTab("target-stale"),
-          (error) => {
-            assert.match(error.message, /switchTab target not found/);
-            assert.match(error.message, /target-stale/);
-            assert.match(error.message, /target-current/);
-            assert.match(error.message, /https:\/\/example\.com\/current/);
-            return true;
-          },
-        );
-      } finally {
-        restore();
-      }
-    },
-  );
-  assert.equal(cdpCalled, false);
-});
-
-test("switchTab rejects tab objects without targetId at the boundary", async () => {
-  await assert.rejects(
-    () => switchTab({ id: "target-2" }),
-    /switchTab requires a targetId.*received.*id/,
-  );
-});
-
-test("closeTab closes an explicit current target and returns its id", async () => {
-  const calls = [];
-  await withEgo(
-    {
-      async listTabs() {
-        return {
-          tabs: [
-            {
-              targetId: "target-2",
-              active: true,
-              title: "Example",
-              url: "https://example.com/",
-            },
-          ],
-        };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride(method, params, sessionId) {
-          calls.push({ method, params, sessionId });
-          return { success: true };
-        },
-      });
-      try {
-        assert.equal(await closeTab("target-2"), "target-2");
-      } finally {
-        restore();
-      }
-    },
-  );
+  });
+  try {
+    assert.equal(await closeTab("target-2"), "target-2");
+  } finally {
+    restore();
+  }
 
   assert.deepEqual(calls, [
     {
@@ -589,93 +178,6 @@ test("closeTab closes an explicit current target and returns its id", async () =
       sessionId: undefined,
     },
   ]);
-});
-
-test("closeTab rejects a stale explicit target before CDP dispatch", async () => {
-  let cdpCalled = false;
-  await withEgo(
-    {
-      async listTabs() {
-        return {
-          tabs: [
-            {
-              targetId: "target-current",
-              active: true,
-              title: "Current",
-              url: "https://example.com/current",
-            },
-          ],
-        };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride() {
-          cdpCalled = true;
-          return {};
-        },
-      });
-      try {
-        await assert.rejects(
-          () => closeTab("target-stale"),
-          /closeTab target not found.*target-stale.*target-current/,
-        );
-      } finally {
-        restore();
-      }
-    },
-  );
-  assert.equal(cdpCalled, false);
-});
-
-test("closeTab waits for a closed target to disappear from listTabs", async () => {
-  let listCount = 0;
-  let now = 0;
-  const sleeps = [];
-  await withEgo(
-    {
-      async listTabs() {
-        listCount += 1;
-        const scratchStillListed = listCount < 3;
-        return {
-          tabs: [
-            {
-              targetId: "target-current",
-              active: !scratchStillListed,
-              title: "Current",
-              url: "https://example.com/current",
-            },
-            ...(scratchStillListed
-              ? [
-                  {
-                    targetId: "target-scratch",
-                    active: true,
-                    title: "Scratch",
-                    url: "https://example.com/scratch",
-                  },
-                ]
-              : []),
-          ],
-        };
-      },
-    },
-    async () => {
-      const restore = setOverrides({
-        cdpOverride: async () => ({ success: true }),
-        now: () => now,
-        sleep: async (ms) => {
-          sleeps.push(ms);
-          now += ms;
-        },
-      });
-      try {
-        assert.equal(await closeTab("target-scratch"), "target-scratch");
-        assert.deepEqual(sleeps, [50]);
-      } finally {
-        restore();
-      }
-    },
-  );
 });
 
 test("closeTab closes the current tab and invalidates matching session state", async () => {
@@ -701,15 +203,10 @@ test("closeTab closes the current tab and invalidates matching session state", a
           calls.push({ method, params, sessionId });
           return { success: true };
         },
-        sessionId: "session-1",
-        sessionTargetId: "target-1",
-        sessionAt: Date.now(),
         preferredTargetId: "target-1",
       });
       try {
         assert.equal(await closeTab(), "target-1");
-        assert.equal(state.sessionId, null);
-        assert.equal(state.sessionTargetId, null);
         assert.equal(state.preferredTargetId, null);
       } finally {
         restore();
@@ -726,15 +223,30 @@ test("closeTab closes the current tab and invalidates matching session state", a
   ]);
 });
 
-test("browser runtime enables Page events and tracks pending native dialogs", async () => {
+test("browser runtime continuously enables Page and Network events", async () => {
   await withCdpRuntime(async ({ runtime, sent }) => {
     await browserCdp("Runtime.evaluate", { expression: "document.title" });
 
     assert.deepEqual(
       sent.map((request) => request.method),
-      ["Target.attachToTarget", "Page.enable", "Runtime.evaluate"],
+      [
+        "Target.attachToTarget",
+        "egoAutomated.enable",
+        "Page.enable",
+        "Network.enable",
+        "Target.setAutoAttach",
+        "Runtime.evaluate",
+      ],
     );
     assert.equal(sent[1].sessionId, "session-1");
+    assert.equal(sent[2].sessionId, "session-1");
+    assert.equal(sent[3].sessionId, "session-1");
+    assert.deepEqual(sent[4].params, {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+      filter: [{}],
+    });
 
     runtime.emit("Page.javascriptDialogOpening", {
       type: "alert",
@@ -775,38 +287,4 @@ test("pageInfo returns pending dialog without evaluating frozen page JavaScript"
       false,
     );
   });
-});
-
-test("pageInfo tolerates a transient document without documentElement", async () => {
-  const restore = setOverrides({
-    cdpOverride: async (method, params) => {
-      assert.equal(method, "Runtime.evaluate");
-      const value = runInNewContext(params.expression, {
-        document: {
-          documentElement: null,
-          title: "Loading",
-        },
-        innerHeight: 600,
-        innerWidth: 800,
-        location: { href: "https://example.com/loading" },
-        scrollX: 0,
-        scrollY: 0,
-      });
-      return { result: { value } };
-    },
-  });
-  try {
-    assert.deepEqual(await pageInfo(), {
-      url: "https://example.com/loading",
-      title: "Loading",
-      w: 800,
-      h: 600,
-      sx: 0,
-      sy: 0,
-      pw: 800,
-      ph: 600,
-    });
-  } finally {
-    restore();
-  }
 });

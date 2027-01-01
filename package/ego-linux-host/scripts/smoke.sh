@@ -20,11 +20,17 @@ export PATH="$ROOT/bin:$PATH"
 # ensure node resolves bin to this package
 node "$ROOT/bin/ego-browser.mjs" --doctor
 node "$ROOT/bin/ego-browser.mjs" nodejs <<'EOF'
-const task = await taskSpaces.useOrCreate('linux-smoke')
-await browser.openOrReuseTab('https://example.com', { wait: true, timeout: 20000 })
-const title = await page.title()
-const snap = await page.snapshot()
-if (!title) throw new Error('missing title')
-if (!snap || !String(snap).trim()) throw new Error('empty snapshot')
-console.log(JSON.stringify({ taskSpaceId: task.id, title, snapHead: String(snap).slice(0, 200) }, null, 2))
+const taskName = `linux-smoke-${Date.now()}`
+const task = await createTaskSpace(taskName)
+try {
+  const page = task.page('p1')
+  await page.goto('https://example.com', { timeout: 20000 })
+  const title = await page.title()
+  const snap = await page.snapshot()
+  if (!title) throw new Error('missing title')
+  if (!snap || !String(snap).trim()) throw new Error('empty snapshot')
+  console.log(JSON.stringify({ taskSpaceId: task.id, title, snapHead: String(snap).slice(0, 200) }, null, 2))
+} finally {
+  await task.finish({ keep: [] })
+}
 EOF

@@ -1264,7 +1264,32 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
     }
   }
 
-  async function createTaskSpace(params: { name?: string } = {}) {
+  async function listProfiles() {
+    return {
+      profiles: [
+        {
+          id: "Default",
+          name: "Default",
+          isDefault: true,
+        },
+      ],
+    };
+  }
+
+  async function createTaskSpace(
+    params: { name?: string; profileId?: string } = {},
+  ) {
+    if (
+      params?.profileId !== undefined &&
+      params.profileId !== "" &&
+      params.profileId !== "default" &&
+      params.profileId !== "Default"
+    ) {
+      return {
+        error: "Profile not found",
+        error_code: "EGO_PROFILE_NOT_FOUND",
+      };
+    }
     await collectStaleSpaces();
     // A long-lived daemon otherwise accumulates every space ever created: the
     // startup prune never runs. Spaces a live client selected are kept, so a
@@ -1276,6 +1301,25 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
         ? params.name
         : "untitled";
     const space = deps.spaceManager.createAgentSpace(name);
+    // ego-browser v2.3.0 expects a newly created task space to expose a
+    // default tab immediately; without one it times out and closes the space.
+    try {
+      const readerTab = focusedTargetId;
+      const readerId = focusHolder;
+      const targetId = await deps.getCdp().createTarget("about:blank");
+      focusedTargetId = targetId;
+      deps.spaceManager.assignTarget(targetId, space.id);
+      await applyViewport(targetId);
+      if (readerTab && readerId !== null && readerId !== currentClientId()) {
+        await ensureTabActive(readerTab);
+      }
+    } catch (err) {
+      deps.log?.(
+        `failed to create default tab for task space ${space.id}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
     return publicSpace(space);
   }
 
@@ -1498,6 +1542,8 @@ export function createEgoRuntime(deps: EgoRuntimeDeps): EgoRuntime {
   async function handle(method: string, params: any = {}): Promise<any> {
     const name = normalizeMethod(method);
     switch (name) {
+      case "listProfiles":
+        return listProfiles();
       case "listTaskSpaces":
         return listTaskSpaces();
       case "createTaskSpace":
