@@ -1445,3 +1445,49 @@ test("Target.activateTarget makes that tab active for listTabs and snapshot acro
   sm.reconcileTargets(["T2"]);
   assert.equal(sm.activeTargetForSelected(), "T2");
 });
+
+test("listProfiles returns Default profile and createTaskSpace validates profileId", async () => {
+  const { runtime } = setup();
+
+  const { profiles } = await runtime.handle("listProfiles", {});
+  assert.deepEqual(profiles, [
+    { id: "Default", name: "Default", isDefault: true },
+  ]);
+
+  const created = await runtime.handle("createTaskSpace", {
+    name: "default-profile",
+    profileId: "Default",
+  });
+  assert.equal(created.name, "default-profile");
+  assert.equal(typeof created.id, "number");
+
+  const missing = await runtime.handle("createTaskSpace", {
+    name: "other-profile",
+    profileId: "Profile 99",
+  });
+  assert.equal(missing.error_code, "EGO_PROFILE_NOT_FOUND");
+});
+
+test("snapshot supports v2.3.0 subtree scope and root parameter", async () => {
+  const { runtime, fakeCdp } = setup();
+  const space = await runtime.handle("createTaskSpace", { name: "sub" });
+  await runtime.handle("useTaskSpace", { id: space.id });
+  await runtime.handle("createTab", { url: "https://example.com" });
+
+  await assert.rejects(
+    () => runtime.handle("snapshot", { scope: "subtree" }),
+    (err: any) => err.error_code === "EGO_INVALID_ARGUMENT",
+  );
+
+  const queries: any[] = [];
+  const origSend = fakeCdp.send;
+  fakeCdp.send = async (method, params, sessionId) => {
+    if (method === "Accessibility.queryAXTree") {
+      queries.push(params);
+      return { nodes: [] };
+    }
+    return origSend(method, params, sessionId);
+  };
+  await runtime.handle("snapshot", { scope: "subtree", root: 42 });
+  assert.deepEqual(queries, [{ backendNodeId: 42 }]);
+});

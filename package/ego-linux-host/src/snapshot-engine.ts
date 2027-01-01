@@ -9,6 +9,8 @@ import type { CdpBridge } from "./cdp-bridge.js";
 import { makeEgoError } from "./errors.js";
 
 export type SnapshotOptions = {
+  scope?: "full_page" | "only_within_viewport" | "subtree";
+  root?: number;
   includeActionMarks?: boolean;
   includeStableLocator?: boolean;
   maxResultLength?: number;
@@ -303,9 +305,20 @@ export async function snapshotPage(
   sessionId: string,
   options?: SnapshotOptions,
 ): Promise<SnapshotResult> {
+  let root = options?.rootBackendNodeId;
+  if (options?.scope === "subtree") {
+    if (!Number.isFinite(options.root)) {
+      throw makeEgoError(
+        "EGO_INVALID_ARGUMENT",
+        "snapshot with scope 'subtree' requires a numeric root backendNodeId",
+      );
+    }
+    root = options.root;
+  } else if (!Number.isFinite(root) && Number.isFinite(options?.root)) {
+    root = options.root;
+  }
   try {
     await cdp.send("Accessibility.enable", {}, sessionId);
-    let root = options?.rootBackendNodeId;
     if (!Number.isFinite(root)) {
       // The whole page is queryAXTree from the document root, not
       // getFullAXTree: same nodes and same cost, but in document order. The
