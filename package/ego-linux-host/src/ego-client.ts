@@ -178,8 +178,9 @@ type EgoClient = {
   listTabs: () => Promise<any>;
   createTab: (url?: string) => Promise<any>;
   findReusableTab: (params?: { url?: string; match?: string }) => Promise<any>;
+  listProfiles: () => Promise<any>;
   listTaskSpaces: () => Promise<any>;
-  createTaskSpace: (name: string) => Promise<any>;
+  createTaskSpace: (name: string, profileId?: string) => Promise<any>;
   useTaskSpace: (id: number) => Promise<any>;
   claimTaskSpace: (id: number, name?: string) => Promise<any>;
   completeTaskSpace: () => Promise<any>;
@@ -209,9 +210,13 @@ export function installEgoClient(conn: HostConnection): void {
       ),
     findReusableTab: (params = {}) =>
       conn.request("ego.findReusableTab", params),
+    listProfiles: () => conn.request("ego.listProfiles", {}),
     listTaskSpaces: () => conn.request("ego.listTaskSpaces", {}),
-    createTaskSpace: (name: string) =>
-      conn.request("ego.createTaskSpace", { name }),
+    createTaskSpace: (name: string, profileId?: string) =>
+      conn.request("ego.createTaskSpace", {
+        name,
+        ...(profileId !== undefined ? { profileId } : {}),
+      }),
     useTaskSpace: (id: number) => conn.request("ego.useTaskSpace", { id }),
     claimTaskSpace: (id: number, name?: string) =>
       conn.request("ego.claimTaskSpace", {

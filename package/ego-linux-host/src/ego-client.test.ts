@@ -254,30 +254,35 @@ test("parseCliFlags detects help/doctor/reload", () => {
     help: true,
     doctor: false,
     reload: false,
+    skill: false,
     remaining: [],
   });
   assert.deepEqual(parseCliFlags(["-h"]), {
     help: true,
     doctor: false,
     reload: false,
+    skill: false,
     remaining: [],
   });
   assert.deepEqual(parseCliFlags(["nodejs", "--doctor"]), {
     help: false,
     doctor: true,
     reload: false,
+    skill: false,
     remaining: [],
   });
   assert.deepEqual(parseCliFlags(["--reload"]), {
     help: false,
     doctor: false,
     reload: true,
+    skill: false,
     remaining: [],
   });
   assert.deepEqual(parseCliFlags(["nodejs"]), {
     help: false,
     doctor: false,
     reload: false,
+    skill: false,
     remaining: [],
   });
 });
@@ -397,4 +402,30 @@ test("ensureHost unlinks stale socket before failing on missing daemon", async (
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("ego-browser skill prints the built usage guide without starting the host", async () => {
+  assert.deepEqual(parseCliFlags(["skill"]), {
+    help: false,
+    doctor: false,
+    reload: false,
+    skill: true,
+    remaining: [],
+  });
+
+  let text = "";
+  const stream = {
+    write(chunk: string | Uint8Array) {
+      text += chunk.toString();
+      return true;
+    },
+  } as unknown as NodeJS.WritableStream;
+  const code = await runCli(["skill"], {
+    stdout: stream,
+    ensureHost: async () => {
+      throw new Error("skill command must not start host daemon");
+    },
+  });
+  assert.equal(code, 0);
+  assert.match(text, /\[ego-browser:skill\] end of guide/);
 });

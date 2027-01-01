@@ -5,7 +5,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { open, mkdir, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -40,6 +40,7 @@ Commands:
   ego-browser --doctor         ensure host and print diagnostics
   ego-browser --reload         apply current effective host configuration
                               (restart Chromium if launch fields change; otherwise reconnect CDP)
+  ego-browser skill            print the version-matched ego-browser usage guide
 `;
 
 export type RunCliOptions = {
@@ -66,6 +67,7 @@ export type CliFlags = {
   help: boolean;
   doctor: boolean;
   reload: boolean;
+  skill: boolean;
   remaining: string[];
 };
 
@@ -76,24 +78,52 @@ export function stripNodejsSubcommand(argv: string[]): string[] {
 }
 
 /**
- * Parse argv: strip nodejs, detect --help / --doctor / --reload as first flag.
+ * Parse argv: strip nodejs, detect --help / --doctor / --reload / skill as first flag.
  */
 export function parseCliFlags(argv: string[]): CliFlags {
   const stripped = stripNodejsSubcommand(argv);
   const head = stripped[0];
   if (head === "--help" || head === "-h") {
-    return { help: true, doctor: false, reload: false, remaining: [] };
+    return {
+      help: true,
+      doctor: false,
+      reload: false,
+      skill: false,
+      remaining: [],
+    };
   }
   if (head === "--doctor") {
-    return { help: false, doctor: true, reload: false, remaining: [] };
+    return {
+      help: false,
+      doctor: true,
+      reload: false,
+      skill: false,
+      remaining: [],
+    };
   }
   if (head === "--reload") {
-    return { help: false, doctor: false, reload: true, remaining: [] };
+    return {
+      help: false,
+      doctor: false,
+      reload: true,
+      skill: false,
+      remaining: [],
+    };
+  }
+  if (head === "skill") {
+    return {
+      help: false,
+      doctor: false,
+      reload: false,
+      skill: true,
+      remaining: [],
+    };
   }
   return {
     help: false,
     doctor: false,
     reload: false,
+    skill: false,
     remaining: stripped,
   };
 }
@@ -129,6 +159,38 @@ export function resolveHarnessPath(
       "ego-browser harness not found. Build it first:",
       "  cd package/ego-browser && npm ci && npm run build",
       `Looked under: ${sibling}`,
+    ].join("\n"),
+  );
+}
+
+/**
+ * Resolve built usage guide markdown printed by `ego-browser skill`.
+ * Prefers the Unix-flavored macOS guide (no Windows PowerShell/cmd passages).
+ */
+export function resolveSkillGuidePath(
+  packageRoot: string = PACKAGE_ROOT,
+): string {
+  const guideDir = join(
+    packageRoot,
+    "..",
+    "ego-browser",
+    "dist",
+    "out",
+    "ego-browser",
+  );
+  const candidates = [
+    join(guideDir, "SKILL.linux.md"),
+    join(guideDir, "SKILL.macos.md"),
+    join(guideDir, "SKILL.md"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  throw new Error(
+    [
+      "ego-browser usage guide not found. Build it first:",
+      "  cd package/ego-browser && npm ci && npm run build",
+      `Looked under: ${guideDir}`,
     ].join("\n"),
   );
 }
@@ -349,6 +411,14 @@ async function runCliInner(
   if (flags.help) {
     writeStream(stdout, CLI_HELP);
     if (!CLI_HELP.endsWith("\n")) writeStream(stdout, "\n");
+    return 0;
+  }
+
+  if (flags.skill) {
+    const guidePath = resolveSkillGuidePath(packageRoot);
+    const guide = readFileSync(guidePath, "utf8");
+    writeStream(stdout, guide);
+    if (!guide.endsWith("\n")) writeStream(stdout, "\n");
     return 0;
   }
 

@@ -322,3 +322,187 @@ test("snapshotPage throws EGO_SNAPSHOT_FAILED on CDP failure", async () => {
     },
   );
 });
+
+test("interactiveOnly keeps only actionable controls and preserves locator nth indices", () => {
+  const nodes = [
+    {
+      role: { value: "RootWebArea" },
+      name: { value: "App" },
+      backendDOMNodeId: 1,
+    },
+    {
+      role: { value: "heading" },
+      name: { value: "Settings" },
+      backendDOMNodeId: 2,
+    },
+    {
+      role: { value: "StaticText" },
+      name: { value: "Save" },
+      backendDOMNodeId: 3,
+    },
+    { role: { value: "button" }, name: { value: "Save" }, backendDOMNodeId: 4 },
+    {
+      role: { value: "paragraph" },
+      name: { value: "Note" },
+      backendDOMNodeId: 5,
+    },
+    {
+      role: { value: "textbox" },
+      name: { value: "Email" },
+      backendDOMNodeId: 6,
+    },
+    { role: { value: "button" }, name: { value: "Save" }, backendDOMNodeId: 7 },
+    { role: { value: "link" }, name: { value: "Cancel" }, backendDOMNodeId: 8 },
+  ];
+  const snap = axTreeToSnapshot(nodes, {
+    includeActionMarks: true,
+    interactiveOnly: true,
+  });
+  assert.deepEqual(snap.content.split("\n"), [
+    '@4 button "Save" loc=role:button[name="Save"] >> nth=0',
+    '@6 textbox "Email"',
+    '@7 button "Save" loc=role:button[name="Save"] >> nth=1',
+    '@8 link "Cancel"',
+  ]);
+  assert.deepEqual(
+    snap.refs.map((r) => r.backendNodeId),
+    [4, 6, 7, 8],
+  );
+});
+
+test("snapshotPage with scope only_within_viewport filters by scrolled layout bounds", async () => {
+  const nodes = [
+    {
+      role: { value: "RootWebArea" },
+      name: { value: "Doc" },
+      backendDOMNodeId: 1,
+    },
+    {
+      role: { value: "button" },
+      name: { value: "Above" },
+      backendDOMNodeId: 10,
+    },
+    {
+      role: { value: "button" },
+      name: { value: "Visible" },
+      backendDOMNodeId: 20,
+    },
+    {
+      role: { value: "button" },
+      name: { value: "Partial" },
+      backendDOMNodeId: 30,
+    },
+    {
+      role: { value: "button" },
+      name: { value: "HiddenZero" },
+      backendDOMNodeId: 40,
+    },
+    {
+      role: { value: "button" },
+      name: { value: "Below" },
+      backendDOMNodeId: 50,
+    },
+  ];
+  const transport = mockTransport();
+  transport.autoReply((msg) => {
+    if (msg.method === "Accessibility.enable")
+      return { id: msg.id, result: {} };
+    if (msg.method === "DOM.getDocument") {
+      return { id: msg.id, result: { root: { backendNodeId: 1 } } };
+    }
+    if (msg.method === "Accessibility.queryAXTree") {
+      return { id: msg.id, result: { nodes } };
+    }
+    if (msg.method === "Page.getLayoutMetrics") {
+      return {
+        id: msg.id,
+        result: {
+          cssVisualViewport: {
+            pageX: 0,
+            pageY: 500,
+            clientWidth: 1000,
+            clientHeight: 600,
+          },
+        },
+      };
+    }
+    if (msg.method === "DOMSnapshot.captureSnapshot") {
+      return {
+        id: msg.id,
+        result: {
+          strings: [],
+          documents: [
+            {
+              scrollOffsetX: 0,
+              scrollOffsetY: 500,
+              nodes: { backendNodeId: [10, 20, 30, 40, 50] },
+              layout: {
+                nodeIndex: [0, 1, 2, 3, 4],
+                bounds: [
+                  [0, 100, 100, 40], // above (bottom=140 <= 500)
+                  [10, 600, 120, 40], // inside [500, 1100]
+                  [10, 1080, 120, 50], // partially overlapping bottom
+                  [10, 650, 0, 40], // zero width
+                  [10, 1200, 120, 40], // below (top=1200 >= 1100)
+                ],
+              },
+            },
+          ],
+        },
+      };
+    }
+    return { id: msg.id, result: {} };
+  });
+  const cdp = createCdpBridge(transport);
+  const snap = await snapshotPage(cdp, "sess-1", {
+    includeActionMarks: true,
+    scope: "only_within_viewport",
+  });
+  assert.deepEqual(
+    snap.refs.map((r) => r.backendNodeId),
+    [1, 20, 30],
+  );
+
+  // Combined with interactiveOnly: drops RootWebArea too
+  const inter = await snapshotPage(cdp, "sess-1", {
+    includeActionMarks: true,
+    scope: "only_within_viewport",
+    interactiveOnly: true,
+  });
+  assert.deepEqual(
+    inter.refs.map((r) => r.backendNodeId),
+    [20, 30],
+  );
+});
+
+test("snapshotPage falls back to full tree if DOMSnapshot fails", async () => {
+  const nodes = [
+    {
+      role: { value: "button" },
+      name: { value: "KeepMe" },
+      backendDOMNodeId: 10,
+    },
+  ];
+  const transport = mockTransport();
+  transport.autoReply((msg) => {
+    if (msg.method === "DOMSnapshot.captureSnapshot") {
+      return { id: msg.id, error: { code: -32000, message: "not supported" } };
+    }
+    if (msg.method === "DOM.getDocument") {
+      return { id: msg.id, result: { root: { backendNodeId: 1 } } };
+    }
+    if (msg.method === "Accessibility.queryAXTree") {
+      return { id: msg.id, result: { nodes } };
+    }
+    return { id: msg.id, result: {} };
+  });
+  const cdp = createCdpBridge(transport);
+  const snap = await snapshotPage(cdp, "sess-1", {
+    includeActionMarks: true,
+    scope: "only_within_viewport",
+  });
+  assert.deepEqual(
+    snap.refs.map((r) => r.backendNodeId),
+    [10],
+  );
+});

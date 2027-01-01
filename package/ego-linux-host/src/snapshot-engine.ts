@@ -9,6 +9,9 @@ import type { CdpBridge } from "./cdp-bridge.js";
 import { makeEgoError } from "./errors.js";
 
 export type SnapshotOptions = {
+  scope?: "full_page" | "only_within_viewport" | "subtree";
+  root?: number;
+  interactiveOnly?: boolean;
   includeActionMarks?: boolean;
   includeStableLocator?: boolean;
   maxResultLength?: number;
@@ -122,6 +125,27 @@ function nodeBackendId(node: any): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** Actionable control roles emitted when `interactiveOnly` is true. */
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "slider",
+  "spinbutton",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "tab",
+  "treeitem",
+]);
+
 /** Bullets and numbers rendered by ::marker: a row nothing can read or act on. */
 const NOISE_ROLES = new Set(["ListMarker"]);
 
@@ -223,7 +247,9 @@ function locatorSuffix(
 export function axTreeToSnapshot(
   axNodes: any[],
   options: SnapshotOptions = {},
+  visibleNodeIds?: ReadonlySet<number>,
 ): SnapshotResult {
+  const interactiveOnly = options.interactiveOnly === true;
   const includeActionMarks = options.includeActionMarks === true;
   const includeStableLocator = options.includeStableLocator === true;
   const maxResultLength = options.maxResultLength;
@@ -241,6 +267,15 @@ export function axTreeToSnapshot(
     const name = nodeName(node);
     const backendNodeId = nodeBackendId(node)!;
     const id = backendNodeId;
+
+    if (interactiveOnly && !INTERACTIVE_ROLES.has(role)) continue;
+    if (
+      visibleNodeIds &&
+      role !== "RootWebArea" &&
+      !visibleNodeIds.has(backendNodeId)
+    ) {
+      continue;
+    }
 
     // A StaticText child that only repeats its parent's name adds a row and no
     // information; the parent row already carries the text and a usable ref.
@@ -295,6 +330,80 @@ function timeoutAdvice(detail: string): string {
 }
 
 /**
+ * Compute backendNodeIds whose layout box intersects the current viewport.
+ * Uses a single DOMSnapshot.captureSnapshot + Page.getLayoutMetrics pair.
+ * Returns undefined on failure so snapshotPage falls back to the full tree.
+ */
+async function collectViewportNodeIds(
+  cdp: CdpBridge,
+  sessionId: string,
+): Promise<Set<number> | undefined> {
+  try {
+    const [metrics, snapshot] = await Promise.all([
+      cdp.send("Page.getLayoutMetrics", {}, sessionId),
+      cdp.send(
+        "DOMSnapshot.captureSnapshot",
+        { computedStyles: [] },
+        sessionId,
+      ),
+    ]);
+    const doc = snapshot?.documents?.[0];
+    const nodeIndices = doc?.layout?.nodeIndex;
+    const bounds = doc?.layout?.bounds;
+    const backendIds = doc?.nodes?.backendNodeId;
+    if (
+      !Array.isArray(nodeIndices) ||
+      !Array.isArray(bounds) ||
+      !Array.isArray(backendIds)
+    ) {
+      return undefined;
+    }
+
+    const vp =
+      metrics?.cssVisualViewport ??
+      metrics?.cssLayoutViewport ??
+      metrics?.layoutViewport;
+    const vpWidth = Number(vp?.clientWidth);
+    const vpHeight = Number(vp?.clientHeight);
+    if (
+      !Number.isFinite(vpWidth) ||
+      !Number.isFinite(vpHeight) ||
+      vpWidth <= 0 ||
+      vpHeight <= 0
+    ) {
+      return undefined;
+    }
+    const vpLeft = Number.isFinite(doc?.scrollOffsetX)
+      ? Number(doc.scrollOffsetX)
+      : Number(vp?.pageX ?? 0);
+    const vpTop = Number.isFinite(doc?.scrollOffsetY)
+      ? Number(doc.scrollOffsetY)
+      : Number(vp?.pageY ?? 0);
+    const vpRight = vpLeft + vpWidth;
+    const vpBottom = vpTop + vpHeight;
+
+    const visible = new Set<number>();
+    const count = Math.min(nodeIndices.length, bounds.length);
+    for (let i = 0; i < count; i++) {
+      const box = bounds[i];
+      if (!Array.isArray(box) || box.length < 4) continue;
+      const x = Number(box[0]);
+      const y = Number(box[1]);
+      const w = Number(box[2]);
+      const h = Number(box[3]);
+      if (w <= 0 || h <= 0) continue;
+      if (x < vpRight && x + w > vpLeft && y < vpBottom && y + h > vpTop) {
+        const backendId = Number(backendIds[nodeIndices[i]]);
+        if (Number.isFinite(backendId)) visible.add(backendId);
+      }
+    }
+    return visible;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Fetch full AX tree via CDP and serialize.
  * On any failure throws EGO_SNAPSHOT_FAILED.
  */
@@ -303,9 +412,22 @@ export async function snapshotPage(
   sessionId: string,
   options?: SnapshotOptions,
 ): Promise<SnapshotResult> {
+  let root = options?.rootBackendNodeId;
+  if (options?.scope === "subtree") {
+    if (!Number.isFinite(options.root)) {
+      throw makeEgoError(
+        "EGO_INVALID_ARGUMENT",
+        "snapshot with scope 'subtree' requires a numeric root backendNodeId",
+      );
+    }
+    root = options.root;
+  } else if (!Number.isFinite(root) && Number.isFinite(options?.root)) {
+    root = options.root;
+  }
+  const wantViewport =
+    options?.scope === "only_within_viewport" && !Number.isFinite(root);
   try {
     await cdp.send("Accessibility.enable", {}, sessionId);
-    let root = options?.rootBackendNodeId;
     if (!Number.isFinite(root)) {
       // The whole page is queryAXTree from the document root, not
       // getFullAXTree: same nodes and same cost, but in document order. The
@@ -315,15 +437,21 @@ export async function snapshotPage(
       const doc = await cdp.send("DOM.getDocument", { depth: 0 }, sessionId);
       root = doc?.root?.backendNodeId;
     }
+    const visiblePromise = wantViewport
+      ? collectViewportNodeIds(cdp, sessionId)
+      : Promise.resolve(undefined);
     // Scoping to one node's subtree is the difference between reading the
     // section you care about and spending the budget on the site menu.
-    const result = Number.isFinite(root)
-      ? await cdp.send(
-          "Accessibility.queryAXTree",
-          { backendNodeId: root },
-          sessionId,
-        )
-      : await cdp.send("Accessibility.getFullAXTree", {}, sessionId);
+    const [result, visibleNodeIds] = await Promise.all([
+      Number.isFinite(root)
+        ? cdp.send(
+            "Accessibility.queryAXTree",
+            { backendNodeId: root },
+            sessionId,
+          )
+        : cdp.send("Accessibility.getFullAXTree", {}, sessionId),
+      visiblePromise,
+    ]);
     const nodes = result?.nodes;
     if (!Array.isArray(nodes)) {
       throw makeEgoError(
@@ -333,7 +461,7 @@ export async function snapshotPage(
           : `Accessibility.queryAXTree returned no nodes array for backendNodeId ${root}`,
       );
     }
-    return axTreeToSnapshot(nodes, options);
+    return axTreeToSnapshot(nodes, options, visibleNodeIds);
   } catch (err) {
     if (
       err &&

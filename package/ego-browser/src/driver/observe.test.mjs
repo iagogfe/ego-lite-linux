@@ -2,19 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import {
   browserCdp,
   invalidateSession,
 } from "../../dist/src/browser-runtime.js";
 import {
-  drainEvents,
-  screenshot,
+  captureScreenshot,
+  elementCenter,
   snapshot,
+  snapshotText,
 } from "../../dist/src/driver/observe.js";
-import { describeSelector } from "../../dist/src/locator-query.js";
-import { innerText } from "../../dist/src/driver/locator.js";
 import { setOverrides } from "../../dist/src/state.js";
 
 function withCdpRuntime(fn) {
@@ -42,7 +41,21 @@ function withCdpRuntime(fn) {
       } else if (request.method === "Page.captureScreenshot") {
         result = { data: Buffer.from("png").toString("base64") };
       } else if (request.method === "Runtime.evaluate") {
-        result = { result: { value: "1" } };
+        result = {
+          result: {
+            value:
+              request.params.expression === "window.devicePixelRatio"
+                ? 2
+                : {
+                    w: 800,
+                    h: 600,
+                    sx: 24,
+                    sy: 1200,
+                    pw: 1600,
+                    ph: 3000,
+                  },
+          },
+        };
       }
       queueMicrotask(() =>
         runtime.onCDPMessage(JSON.stringify({ id: request.id, result })),
@@ -68,7 +81,90 @@ function withCdpRuntime(fn) {
     });
 }
 
-test("screenshot skips page metric JavaScript while a native dialog is pending", async () => {
+test("snapshot compacts the native result before returning it", async () => {
+  const previous = globalThis.ego;
+  const calls = [];
+  globalThis.ego = {
+    async snapshot(options) {
+      calls.push(options);
+      return {
+        content: [
+          "root",
+          "  container",
+          "    button [ref=1, loc=unstable]",
+        ].join("\n"),
+        refs: [{ refId: 1, backendNodeId: 1, loc: "unstable" }],
+      };
+    },
+  };
+
+  try {
+    const result = await snapshot({ scope: "full_page" });
+    assert.deepEqual(calls, [{ scope: "full_page" }]);
+    assert.equal(result.content, "root\n  button [ref=1]");
+    assert.equal(result.refs[0].loc, undefined);
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("snapshotText forwards a subtree root to the native snapshot", async () => {
+  const previous = globalThis.ego;
+  const calls = [];
+  globalThis.ego = {
+    async snapshot(options) {
+      calls.push(options);
+      return { content: "button [ref=21]", refs: [] };
+    },
+  };
+
+  try {
+    assert.equal(
+      await snapshotText({ scope: "subtree", root: 21 }),
+      "button [ref=21]",
+    );
+    assert.deepEqual(calls, [
+      {
+        scope: "subtree",
+        root: 21,
+        includeActionMarks: true,
+        includeStableLocator: true,
+      },
+    ]);
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("snapshotText keeps the internal frameId option off the v1 surface", async () => {
+  const previous = globalThis.ego;
+  const calls = [];
+  globalThis.ego = {
+    async snapshot(options) {
+      calls.push(options);
+      return { content: "button [ref=1]", refs: [] };
+    },
+  };
+
+  try {
+    await snapshotText({ scope: "subtree", root: 8, frameId: "frame-child" });
+    assert.deepEqual(calls, [
+      {
+        scope: "subtree",
+        root: 8,
+        includeActionMarks: true,
+        includeStableLocator: true,
+      },
+    ]);
+  } finally {
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("captureScreenshot fails fast while a native dialog is pending", async () => {
   const writes = [];
   const restore = setOverrides({
     async writeFile(path, data) {
@@ -85,403 +181,262 @@ test("screenshot skips page metric JavaScript while a native dialog is pending",
       });
       sent.length = 0;
 
-      await screenshot({ path: "/tmp/ego-browser-dialog-shot.png" });
-
+      // Chromium does not answer Page.captureScreenshot until the dialog
+      // closes, so the capture must not be attempted at all.
+      await assert.rejects(
+        () => captureScreenshot("/tmp/ego-browser-dialog-shot.png"),
+        (error) => {
+          assert.equal(error.code, "EGO_PAGE_DIALOG_OPENED");
+          assert.match(error.message, /page\.dismissDialog\(\)/);
+          return true;
+        },
+      );
       assert.equal(
-        sent.some((request) => request.method === "Runtime.evaluate"),
+        sent.some(
+          (request) =>
+            request.method === "Runtime.evaluate" ||
+            request.method === "Page.captureScreenshot",
+        ),
         false,
       );
-      const shot = sent.find(
-        (request) => request.method === "Page.captureScreenshot",
-      );
-      assert.deepEqual(shot.params, {
-        format: "png",
-        captureBeyondViewport: false,
-      });
     });
   } finally {
     restore();
   }
 
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].path, "/tmp/ego-browser-dialog-shot.png");
+  assert.equal(writes.length, 0);
 });
 
-test("screenshot creates a missing parent directory", async () => {
-  const tempDir = await mkdtemp(join(tmpdir(), "ego-browser-observe-"));
-  const path = join(tempDir, "nested", "shot.png");
-  try {
-    await withCdpRuntime(() => screenshot({ path, raw: true }));
-    assert.equal((await readFile(path)).toString(), "png");
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
-});
-
-test("drainEvents returns the current event array synchronously", () => {
-  assert.ok(Array.isArray(drainEvents()));
-});
-
-test("a capped snapshot says how much it dropped, and keeps every ref", async () => {
-  const previous = globalThis.ego;
-  const content = "x".repeat(5000);
-  globalThis.ego = {
-    async snapshot(options) {
-      // The cap is ours: the host must be asked for the whole page, otherwise
-      // the marker could not name the real size and refs would be partial.
-      assert.equal("maxResultLength" in options, false);
-      return { content, refs: [{ backendNodeId: 42, role: "button" }] };
-    },
-    sendCDPMessage() {},
-  };
-  try {
-    const capped = await snapshot({ maxResultLength: 100 });
-    // One row of 5000 x's: no room for the full marker, so the short one is used.
-    assert.ok(capped.length <= 100, `got ${capped.length}`);
-    assert.match(
-      capped,
-      /\[snapshot truncated: \d+ of 5000 chars, \d+ of 1 rows shown/,
-    );
-    assert.equal(await snapshot(), content);
-  } finally {
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
-  }
-});
-
-test("errors name the selector the agent wrote, not the internal form", () => {
-  assert.equal(
-    describeSelector(
-      "internal:scope:" +
-        encodeURIComponent(
-          JSON.stringify({ base: "loc=role:region", child: "loc=role:link" }),
-        ),
-    ),
-    "loc=role:region >> loc=role:link",
-  );
-  assert.equal(
-    describeSelector("internal:nth=0;loc=role:searchbox"),
-    "loc=role:searchbox (match #1)",
-  );
-  assert.equal(
-    describeSelector("internal:last;loc=css:a"),
-    "loc=css:a (last match)",
-  );
-  assert.equal(describeSelector("#plain"), "#plain");
-});
-
-test("a @N from the snapshot resolves to the element that line names, past the cut too", async () => {
-  // Literal shape of the host snapshot engine: the printed @N is the node's
-  // backendNodeId, which is the key DOM.resolveNode takes. When the two drifted
-  // apart, refs either missed or hit a different element in silence.
-  const rows = [
-    { id: 10, role: "heading", name: "Example Domain" },
-    { id: 13, role: "link", name: "Learn more" },
-    { id: 4821, role: "button", name: "Far below the cut" },
-  ];
-  const content = rows
-    .map((r) => `@${r.id} ${r.role} ${JSON.stringify(r.name)}`)
-    .join("\n");
-  const previous = globalThis.ego;
-  globalThis.ego = {
-    async snapshot() {
-      return {
-        content,
-        refs: rows.map((r) => ({
-          id: r.id,
-          backendNodeId: r.id,
-          role: r.role,
-          name: r.name,
-        })),
-      };
-    },
-    sendCDPMessage() {},
-  };
+test("captureScreenshot clips the currently visible scrolled viewport", async () => {
   const restore = setOverrides({
-    cdpOverride: async (method, params) => {
-      if (method === "DOM.resolveNode") {
-        return {
-          object: {
-            objectId: `node-${params.backendNodeId}`,
-            className: "HTMLElement",
-          },
-        };
-      }
-      if (method === "Runtime.callFunctionOn") {
-        const id = Number(String(params.objectId).replace("node-", ""));
-        return { result: { value: rows.find((r) => r.id === id)?.name } };
-      }
-      return {};
-    },
+    async writeFile() {},
   });
   try {
-    // Cap so only the first row survives in the text (80 chars leaves room for
-    // the short marker only).
-    const capped = await snapshot({ maxResultLength: 80 });
-    assert.match(capped, /truncated: \d+ of \d+ chars/);
-    assert.equal(capped.includes("Far below the cut"), false);
+    await withCdpRuntime(async ({ sent }) => {
+      await captureScreenshot("/tmp/ego-browser-scrolled-shot.png");
 
-    for (const row of rows) {
-      assert.equal(await innerText(`@${row.id}`), row.name);
-    }
+      const screenshot = sent.find(
+        (request) => request.method === "Page.captureScreenshot",
+      );
+      assert.deepEqual(screenshot.params, {
+        format: "png",
+        captureBeyondViewport: false,
+        clip: {
+          x: 24,
+          y: 1200,
+          width: 800,
+          height: 600,
+          scale: 0.5,
+        },
+      });
+    });
   } finally {
     restore();
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
   }
 });
 
-test("a text or document ref resolves to the element carrying the text", async () => {
-  const previous = globalThis.ego;
-  globalThis.ego = {
-    async snapshot() {
-      return {
-        content: '@19 StaticText "Example Domain"',
-        refs: [
-          {
-            id: 19,
-            backendNodeId: 19,
-            role: "StaticText",
-            name: "Example Domain",
-          },
-        ],
-      };
-    },
-    sendCDPMessage() {},
-  };
+test("captureScreenshot keeps CSS-pixel sizing when scale is explicit", async () => {
+  const restore = setOverrides({
+    async writeFile() {},
+  });
+  try {
+    await withCdpRuntime(async ({ sent }) => {
+      await captureScreenshot("/tmp/ego-browser-css-shot.png", {
+        scale: "css",
+      });
+
+      assert.equal(
+        sent.some((request) => request.method === "Runtime.evaluate"),
+        true,
+      );
+      const screenshot = sent.find(
+        (request) => request.method === "Page.captureScreenshot",
+      );
+      assert.equal(screenshot.params.clip.scale, 0.5);
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("captureScreenshot rejects unsupported device scale", async () => {
+  await assert.rejects(
+    () =>
+      captureScreenshot("/tmp/ego-browser-device-shot.png", {
+        scale: "device",
+      }),
+    /captureScreenshot scale must be css/,
+  );
+});
+
+test("captureScreenshot creates missing parent directories", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ego-browser-screenshot-test-"));
+  const outputPath = join(root, "nested", "screenshots", "page.png");
+  try {
+    await withCdpRuntime(async () => {
+      assert.equal(await captureScreenshot(outputPath), outputPath);
+    });
+    assert.equal(await readFile(outputPath, "utf8"), "png");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("captureScreenshot without a path writes unique files to EGO_BROWSER_OUTPUT_DIR", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ego-browser-output-dir-test-"));
+  const previous = globalThis.EGO_BROWSER_OUTPUT_DIR;
+  globalThis.EGO_BROWSER_OUTPUT_DIR = root;
+  try {
+    await withCdpRuntime(async () => {
+      const first = await captureScreenshot();
+      const second = await captureScreenshot();
+      assert.equal(dirname(first), root);
+      assert.equal(dirname(second), root);
+      assert.match(basename(first), /^ego-browser-shot-\d{6}\.png$/);
+      assert.notEqual(first, second);
+      assert.equal(await readFile(first, "utf8"), "png");
+    });
+  } finally {
+    if (previous === undefined) delete globalThis.EGO_BROWSER_OUTPUT_DIR;
+    else globalThis.EGO_BROWSER_OUTPUT_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("captureScreenshot without a path falls back to tmpdir", async () => {
+  assert.equal(globalThis.EGO_BROWSER_OUTPUT_DIR, undefined);
+  const restore = setOverrides({ async writeFile() {} });
+  try {
+    await withCdpRuntime(async () => {
+      assert.equal(dirname(await captureScreenshot()), tmpdir());
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("captureScreenshot rejects a relative EGO_BROWSER_OUTPUT_DIR", async () => {
+  const previous = globalThis.EGO_BROWSER_OUTPUT_DIR;
+  globalThis.EGO_BROWSER_OUTPUT_DIR = "shots";
+  const restore = setOverrides({ async writeFile() {} });
+  try {
+    await withCdpRuntime(async () => {
+      await assert.rejects(
+        captureScreenshot(),
+        /EGO_BROWSER_OUTPUT_DIR must be an absolute directory path/,
+      );
+    });
+  } finally {
+    restore();
+    if (previous === undefined) delete globalThis.EGO_BROWSER_OUTPUT_DIR;
+    else globalThis.EGO_BROWSER_OUTPUT_DIR = previous;
+  }
+});
+
+test("elementCenter finds a role locator in a same-process iframe after a top-document miss", async () => {
   const calls = [];
-  const restore = setOverrides({
-    cdpOverride: async (method, params) => {
-      calls.push(method);
-      if (method === "DOM.resolveNode") {
-        return { object: { objectId: "text-node", className: "Text" } };
-      }
-      if (
-        method === "Runtime.callFunctionOn" &&
-        params.objectId === "text-node"
-      ) {
-        // The promotion hop: text node -> its element.
-        assert.match(
-          params.functionDeclaration,
-          /nodeType===3\?this\.parentElement/,
-        );
-        return { result: { objectId: "element-node" } };
-      }
-      return { result: { value: "Example Domain" } };
-    },
-  });
-  try {
-    await snapshot();
-    assert.equal(await innerText("@19"), "Example Domain");
-  } finally {
-    restore();
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
-  }
-});
-
-test("truncation lands on a line boundary and counts what it dropped", async () => {
-  // A mid-line cut once produced a half-written ref (@1812 -> @18) that
-  // resolved to a different element without any error.
-  const rows = [
-    '@11 heading "One"',
-    '@1812 region "Precursors, a long enough row to force a cut here"',
-    '@1900 heading "Two, also long enough to matter for the budget"',
-    '@2000 StaticText "tail, padded so the content exceeds the cap"',
-  ];
-  const previous = globalThis.ego;
-  globalThis.ego = {
-    async snapshot() {
-      return { content: rows.join("\n"), refs: [] };
-    },
-    sendCDPMessage() {},
-  };
-  try {
-    // A cap that falls inside "@1812 region ..." must not emit a partial row.
-    const capped = await snapshot({ maxResultLength: 100 });
-    assert.ok(capped.length <= 100, `got ${capped.length}`);
-    const body = capped.split("\n[")[0];
-    assert.deepEqual(body.split("\n"), ['@11 heading "One"']);
-    assert.match(capped, /\[(?:snapshot )?truncated: \d+ of \d+ chars/);
-  } finally {
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
-  }
-});
-
-test("a ref whose element left the page fails instead of reading the dead node", async () => {
-  const previous = globalThis.ego;
-  globalThis.ego = {
-    async snapshot() {
-      return {
-        content: '@13 link "Learn more"',
-        refs: [{ id: 13, backendNodeId: 13, role: "link", name: "Learn more" }],
-      };
-    },
-    sendCDPMessage() {},
+  const button = {
+    nodeId: "2",
+    ignored: false,
+    role: { value: "button" },
+    name: { value: "Framed" },
+    backendDOMNodeId: 7,
   };
   const restore = setOverrides({
-    cdpOverride: async (method) => {
-      if (method === "DOM.resolveNode") {
-        return {
-          object: { objectId: "dead-node", className: "HTMLAnchorElement" },
-        };
+    cdpOverride(method, params, sessionId) {
+      calls.push({ method, params, sessionId });
+      if (method === "Accessibility.getFullAXTree") {
+        return { nodes: params.frameId === "child-frame" ? [button] : [] };
       }
-      if (method === "Runtime.callFunctionOn") {
-        // The page-side guard: this.isConnected === false.
+      if (method === "Page.getFrameTree") {
         return {
-          result: {},
-          exceptionDetails: {
-            exception: { description: "Error: ego-browser:detached" },
+          frameTree: {
+            frame: { id: "main-frame" },
+            childFrames: [{ frame: { id: "child-frame" } }],
           },
         };
       }
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "DOM.getBoxModel") {
+        assert.equal(params.backendNodeId, 7);
+        return { model: { content: [10, 20, 50, 20, 50, 40, 10, 40] } };
+      }
       return {};
     },
   });
   try {
-    await snapshot();
+    const point = await elementCenter("loc=role:button[name='Framed']");
+    assert.equal(point.x, 30);
+    assert.equal(point.y, 30);
+  } finally {
+    restore();
+  }
+  assert.deepEqual(
+    calls
+      .filter((call) => call.method === "Accessibility.getFullAXTree")
+      .map((call) => call.params.frameId ?? null),
+    [null, null, "child-frame"],
+  );
+});
+
+test("elementCenter keeps a top-document miss when the Page has no iframes", async () => {
+  const restore = setOverrides({
+    cdpOverride(method) {
+      if (method === "Accessibility.getFullAXTree") return { nodes: [] };
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main-frame" } } };
+      }
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      return {};
+    },
+  });
+  try {
     await assert.rejects(
-      () => innerText("@13"),
-      /Ref @13 is stale.*Re-run page\.snapshot\(\)/s,
+      () => elementCenter("loc=role:button[name='Missing']"),
+      /matched 0 elements/,
     );
   } finally {
     restore();
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
   }
 });
 
-test("the truncation marker counts against maxResultLength", async () => {
-  const previous = globalThis.ego;
-  const content = Array.from(
-    { length: 60 },
-    (_, i) => `@${100 + i} StaticText "row ${i} padded out a little"`,
-  ).join("\n");
-  globalThis.ego = {
-    async snapshot() {
-      return { content, refs: [] };
-    },
-    sendCDPMessage() {},
-  };
-  try {
-    for (const cap of [600, 900, 1500]) {
-      const out = await snapshot({ maxResultLength: cap });
-      assert.ok(out.length <= cap, `cap ${cap}: got ${out.length} chars`);
-      assert.match(out, /snapshot truncated/);
-      // Still a clean line boundary before the marker.
-      const body = out.split("\n[snapshot truncated: ")[0];
-      for (const row of body.split("\n")) {
-        assert.ok(content.includes(row), `partial row: ${JSON.stringify(row)}`);
-      }
-    }
-  } finally {
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
-  }
-});
-
-test("snapshot rejects an option nobody reads, on both entry points", async () => {
-  const previous = globalThis.ego;
-  globalThis.ego = {
-    async snapshot() {
-      return { content: '@1 heading "x"', refs: [] };
-    },
-    sendCDPMessage() {},
-  };
-  try {
-    await assert.rejects(
-      () => snapshot({ maxResultLength: 100, includeStableLocatr: true }),
-      /unknown option "includeStableLocatr".*Valid options: includeActionMarks, includeStableLocator, maxResultLength/s,
-    );
-    // The documented ones stay accepted.
-    assert.equal(
-      typeof (await snapshot({ includeStableLocator: true })),
-      "string",
-    );
-  } finally {
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
-  }
-});
-
-test("a cap smaller than the marker still fits, and a useless cap is refused", async () => {
-  const previous = globalThis.ego;
-  const content = Array.from(
-    { length: 40 },
-    (_, i) => `@${100 + i} link "row ${i}"`,
-  ).join("\n");
-  globalThis.ego = {
-    async snapshot() {
-      return { content, refs: [] };
-    },
-    sendCDPMessage() {},
-  };
-  try {
-    for (const cap of [80, 120, 200, 326, 400, 600]) {
-      const out = await snapshot({ maxResultLength: cap });
-      assert.ok(out.length <= cap, `cap ${cap}: got ${out.length}`);
-      assert.match(out, /truncated/);
-    }
-    await assert.rejects(
-      () => snapshot({ maxResultLength: 40 }),
-      /maxResultLength must be at least 80 \(or 0 for the whole page\); got 40/,
-    );
-  } finally {
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
-  }
-});
-
-test("a ref from a page that navigated away is refused, not read", async () => {
-  // backendNodeIds are per-document and Chrome reuses them, so an old @N could
-  // read an unrelated element of the new page and look successful.
-  const previous = globalThis.ego;
-  globalThis.ego = {
-    async snapshot() {
-      return {
-        content: '@13 link "Jump to content"',
-        refs: [
-          { id: 13, backendNodeId: 13, role: "link", name: "Jump to content" },
-        ],
-      };
-    },
-    sendCDPMessage() {},
-  };
-  let token = "doc-1";
+test("elementCenter does not search an out-of-process iframe through the Page session", async () => {
+  const axFrameIds = [];
   const restore = setOverrides({
-    cdpOverride: async (method, params) => {
-      if (
-        method === "Runtime.evaluate" &&
-        /__egoRefDoc/.test(params.expression)
-      ) {
-        return { result: { value: token } };
+    cdpOverride(method, params) {
+      if (method === "Accessibility.getFullAXTree") {
+        axFrameIds.push(params.frameId ?? null);
+        return { nodes: [] };
       }
-      if (method === "DOM.resolveNode") {
+      if (method === "Page.getFrameTree") {
         return {
-          object: { objectId: "node-13", className: "HTMLAnchorElement" },
+          frameTree: {
+            frame: { id: "main-frame" },
+            childFrames: [
+              {
+                frame: { id: "oopif-frame" },
+                childFrames: [{ frame: { id: "oopif-child" } }],
+              },
+              { frame: { id: "same-process-frame" } },
+            ],
+          },
         };
       }
-      if (method === "Runtime.callFunctionOn") {
-        if (/isConnected/.test(params.functionDeclaration)) {
-          return { result: { objectId: params.objectId } };
-        }
-        return { result: { value: "Jump to content" } };
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: [{ type: "iframe", targetId: "oopif-frame" }],
+        };
       }
       return {};
     },
   });
   try {
-    await snapshot();
-    assert.equal(await innerText("@13"), "Jump to content");
-    token = "doc-2"; // the tab navigated
     await assert.rejects(
-      () => innerText("@13"),
-      /Ref @13 was taken from a page that is no longer loaded.*page\.snapshot\(\)/s,
+      () => elementCenter("loc=role:button[name='Missing']"),
+      /matched 0 elements/,
     );
   } finally {
     restore();
-    if (previous === undefined) delete globalThis.ego;
-    else globalThis.ego = previous;
   }
+  assert.deepEqual(axFrameIds, [null, null, "same-process-frame"]);
 });
